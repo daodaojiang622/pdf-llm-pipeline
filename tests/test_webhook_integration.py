@@ -155,5 +155,81 @@ class LambdaWorkerTests(unittest.TestCase):
         )
 
 
+def failed_invocation_event(job_id="job-1", error_type="Runtime.OutOfMemory"):
+    """An SQS event carrying Lambda's record of a failed async S3 invocation."""
+    record = {
+        "version": "1.0",
+        "requestContext": {"condition": "RetriesExhausted", "approximateInvokeCount": 1},
+        "requestPayload": s3_event(job_id),
+        "responseContext": {"statusCode": 200, "functionError": "Unhandled"},
+        "responsePayload": {"errorType": error_type, "errorMessage": "detail"},
+    }
+    return {
+        "Records": [
+            {"messageId": "m-1", "eventSource": "aws:sqs", "body": json.dumps(record)}
+        ]
+    }
+
+
+class ConditionalCheckFailed(Exception):
+    response = {"Error": {"Code": "ConditionalCheckFailedException"}}
+
+
+class FailedInvocationTests(unittest.TestCase):
+    def setUp(self):
+        self.handler = load_handler()
+        self.handler.jobs_table = mock.MagicMock()
+        self.handler.jobs_table.get_item.return_value = {
+            "Item": {"job_id": "job-1", "status": "failed", "webhook_url": URL}
+        }
+        quiet = mock.patch("builtins.print")
+        quiet.start()
+        self.addCleanup(quiet.stop)
+
+    def test_out_of_memory_marks_job_failed_and_notifies(self):
+        with mock.patch.object(self.handler, "notify_job_outcome") as notify:
+            response = self.handler.lambda_handler(failed_invocation_event(), None)
+        self.assertEqual(json.loads(response["body"]), {"failed_jobs": ["job-1"]})
+        update = self.handler.jobs_table.update_item.call_args.kwargs
+        self.assertEqual(update["Key"], {"job_id": "job-1"})
+        self.assertEqual(update["ExpressionAttributeValues"][":failed"], "failed")
+        self.assertIn("Runtime.OutOfMemory", update["ExpressionAttributeValues"][":error"])
+        self.assertIn("NOT #status IN", update["ConditionExpression"])
+        args, kwargs = notify.call_args
+        self.assertEqual(args, ("job-1", "document.failed"))
+        self.assertEqual(kwargs["error"], "Document processing failed")
+
+    def test_finished_job_is_not_notified_again(self):
+        self.handler.jobs_table.update_item.side_effect = ConditionalCheckFailed()
+        with mock.patch.object(self.handler, "notify_job_outcome") as notify:
+            response = self.handler.lambda_handler(failed_invocation_event(), None)
+        self.assertEqual(json.loads(response["body"]), {"failed_jobs": []})
+        notify.assert_not_called()
+
+    def test_timeout_without_error_type_uses_condition(self):
+        event = failed_invocation_event()
+        body = json.loads(event["Records"][0]["body"])
+        body["responsePayload"] = None
+        event["Records"][0]["body"] = json.dumps(body)
+        with mock.patch.object(self.handler, "notify_job_outcome"):
+            self.handler.lambda_handler(event, None)
+        error = self.handler.jobs_table.update_item.call_args.kwargs[
+            "ExpressionAttributeValues"
+        ][":error"]
+        self.assertIn("RetriesExhausted", error)
+
+    def test_unreadable_message_and_other_keys_are_skipped(self):
+        event = failed_invocation_event()
+        event["Records"].append({"messageId": "m-2", "eventSource": "aws:sqs", "body": "not json"})
+        body = json.loads(event["Records"][0]["body"])
+        body["requestPayload"]["Records"][0]["s3"]["object"]["key"] = "output/job-1/x.md"
+        event["Records"][0]["body"] = json.dumps(body)
+        with mock.patch.object(self.handler, "notify_job_outcome") as notify:
+            response = self.handler.lambda_handler(event, None)
+        self.assertEqual(response["statusCode"], 200)
+        self.handler.jobs_table.update_item.assert_not_called()
+        notify.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

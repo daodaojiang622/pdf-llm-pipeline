@@ -17,6 +17,7 @@ SAMPLES = os.path.join(ROOT, "samples")
 sys.path.insert(0, os.path.join(ROOT, "pdf_processor"))
 
 HAS_FITZ = importlib.util.find_spec("fitz") is not None
+HAS_RAPIDOCR = importlib.util.find_spec("rapidocr_onnxruntime") is not None
 HAS_SUMMARY_DEPS = all(importlib.util.find_spec(m) for m in ("requests", "dotenv"))
 SUMMARY_ENV_KEYS = (
     "ALLOW_MOCK_SUMMARY",
@@ -31,8 +32,12 @@ SUMMARY_ENV_KEYS = (
 )
 
 
-def load_ocr_service():
-    """Import ocr_service with MinerU failing, so the PyMuPDF fallback runs."""
+def stub_ocr_dependencies(test):
+    """Make MinerU fail and S3 local for the rest of the test, so the PyMuPDF fallback runs.
+
+    ocr_service imports MinerU when a PDF is processed, so the stubs must stay
+    in place while the test runs, not only while the module is imported.
+    """
     magic = mock.MagicMock()
     magic.PymuDocDataset.side_effect = RuntimeError("MinerU unavailable in tests")
     stubs = {
@@ -51,34 +56,98 @@ def load_ocr_service():
     stubs["services.storage_service"] = types.SimpleNamespace(
         download_to_temp=lambda path: path, write_file=mock.Mock()
     )
-    with mock.patch.dict(sys.modules, stubs):
-        sys.modules.pop("services.ocr_service", None)
-        module = importlib.import_module("services.ocr_service")
+    patcher = mock.patch.dict(sys.modules, stubs)
+    patcher.start()
+    test.addCleanup(patcher.stop)
     sys.modules.pop("services.ocr_service", None)
-    return module
+    return importlib.import_module("services.ocr_service")
 
 
 def sample(*parts):
     return os.path.join(SAMPLES, *parts)
 
 
+class LineGroupingTests(unittest.TestCase):
+    def setUp(self):
+        self.ocr = stub_ocr_dependencies(self)
+
+    @staticmethod
+    def box(left, top, right, bottom):
+        return [[left, top], [right, top], [right, bottom], [left, bottom]]
+
+    def test_boxes_are_read_in_lines_left_to_right(self):
+        results = [
+            (self.box(300, 102, 400, 122), "Name", 0.9),
+            (self.box(10, 200, 90, 220), "Second", 0.9),
+            (self.box(10, 100, 200, 120), "Form W-9", 0.9),
+            (self.box(100, 204, 180, 222), "line", 0.9),
+        ]
+        self.assertEqual(
+            self.ocr._lines_from_boxes(results), "Form W-9 Name\nSecond line"
+        )
+
+    def test_no_results_give_empty_text(self):
+        self.assertEqual(self.ocr._lines_from_boxes(None), "")
+
+    def test_engine_setting(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("OCR_ENGINE", None)
+            self.assertEqual(self.ocr._ocr_engine(), "rapidocr")
+            os.environ["OCR_ENGINE"] = " MinerU "
+            self.assertEqual(self.ocr._ocr_engine(), "mineru")
+            os.environ["OCR_ENGINE"] = "tesseract"
+            with self.assertRaises(ValueError):
+                self.ocr._ocr_engine()
+
+
 @unittest.skipUnless(HAS_FITZ, "PyMuPDF is not installed")
 class ExtractionTests(unittest.TestCase):
     def setUp(self):
-        self.ocr = load_ocr_service()
+        self.ocr = stub_ocr_dependencies(self)
         quiet = mock.patch("builtins.print")
         quiet.start()
         self.addCleanup(quiet.stop)
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("OCR_ENGINE", None)
 
     def test_text_pdf_returns_text(self):
         text = self.ocr.extract_text_from_pdf(sample("irs-w9", "fw9.pdf"))
         self.assertIn("W-9", text)
         self.assertGreater(len(text), 1000)
 
+    def test_text_pdf_does_not_use_rapidocr(self):
+        with mock.patch.object(self.ocr, "_extract_with_rapidocr") as rapidocr:
+            self.ocr.extract_text_from_pdf(sample("irs-w9", "fw9.pdf"))
+        rapidocr.assert_not_called()
+
+    def test_scanned_detection(self):
+        self.assertTrue(self.ocr._is_scanned(sample("generated", "scanned-fw9-p1-3.pdf")))
+        self.assertFalse(self.ocr._is_scanned(sample("irs-w9", "fw9.pdf")))
+        for name in ("encrypted.pdf", "not-a-pdf.pdf", "empty.pdf"):
+            with self.subTest(name=name):
+                self.assertFalse(self.ocr._is_scanned(sample("generated", name)))
+
+    def test_scanned_pdf_uses_rapidocr(self):
+        with mock.patch.object(
+            self.ocr, "_extract_with_rapidocr", return_value="Request for Taxpayer " * 5
+        ) as rapidocr:
+            text = self.ocr.extract_text_from_pdf(sample("generated", "scanned-fw9-p1-3.pdf"))
+        rapidocr.assert_called_once()
+        self.assertIn("Taxpayer", text)
+
     def test_scanned_pdf_without_ocr_raises(self):
+        os.environ["OCR_ENGINE"] = "mineru"
         with self.assertRaises(self.ocr.ExtractionError) as caught:
             self.ocr.extract_text_from_pdf(sample("generated", "scanned-fw9-p1-3.pdf"))
         self.assertIn("No extractable text", str(caught.exception))
+
+    @unittest.skipUnless(HAS_RAPIDOCR, "rapidocr-onnxruntime is not installed")
+    def test_rapidocr_reads_scanned_pdf(self):
+        text = self.ocr.extract_text_from_pdf(sample("generated", "scanned-fw9-p1-3.pdf"))
+        self.assertIn("Taxpayer", text)
+        self.assertGreater(len(text), 3000)
 
     def test_unreadable_files_raise(self):
         for name in ("encrypted.pdf", "not-a-pdf.pdf", "empty.pdf"):

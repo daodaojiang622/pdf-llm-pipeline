@@ -10,7 +10,6 @@ import boto3
 # The services package lives in pdf_processor/, beside this handler
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pdf_processor'))
 
-from services.ocr_service import extract_text_from_pdf
 from services.summary_service import generate_summary
 from services.storage_service import save_file
 from services.webhook_dispatcher import (
@@ -36,6 +35,16 @@ jobs_table = dynamodb.Table(os.environ.get('JOBS_TABLE', 'pdf-processor-jobs'))
 
 # Time reserved after webhook retries so Lambda can exit cleanly
 WEBHOOK_SHUTDOWN_RESERVE_MS = 5000
+
+def extract_text_from_pdf(pdf_path):
+    """Import the OCR service only when a PDF is processed.
+
+    Loading OCR libraries can take longer than Lambda's 10-second init limit, and
+    API requests never need them.
+    """
+    from services.ocr_service import extract_text_from_pdf as extract
+
+    return extract(pdf_path)
 
 def json_default(value):
     """Serialize DynamoDB numbers, which boto3 returns as Decimal."""
@@ -93,6 +102,9 @@ def lambda_handler(event, context):
         elif event.get('Records') and event.get('Records')[0].get('s3'):
             # S3 event (file uploaded)
             return handle_s3_event(event, context)
+        elif event.get('Records') and event.get('Records')[0].get('eventSource') == 'aws:sqs':
+            # Failed S3 invocations, sent to SQS by the function's on-failure destination
+            return handle_failed_invocations(event, context)
         elif event.get('source') == 'aws.events':
             # CloudWatch scheduled event (for processing queues)
             return process_job_queues()
@@ -510,8 +522,74 @@ def handle_s3_event(event, context=None):
         
         # Keep internal exception details out of the external payload
         notify_job(job_id, EVENT_FAILED, context=context, error='Document processing failed')
-        
+
         raise e
+
+def job_id_from_upload_key(key):
+    """Return the job ID from uploads/{job_id}/{file}.pdf, or None for other keys."""
+    parts = key.split('/')
+    if len(parts) < 3 or parts[0] != 'uploads' or not parts[1]:
+        return None
+    return parts[1]
+
+def failure_reason(invocation):
+    """Describe why an async invocation failed, e.g. Runtime.OutOfMemory or a timeout."""
+    response = invocation.get('responsePayload')
+    if isinstance(response, dict) and response.get('errorType'):
+        return response['errorType']
+    condition = (invocation.get('requestContext') or {}).get('condition')
+    return condition or 'Unknown failure'
+
+def handle_failed_invocations(event, context=None):
+    """Mark jobs failed when their S3 invocation ended without finishing.
+
+    Running out of memory or time stops the function before its own error
+    handling runs, so the job would stay in ocr_processing. Lambda sends those
+    invocations to the on-failure queue, which invokes this handler. Jobs the
+    S3 handler already finished or marked failed are left unchanged, so each
+    job gets at most one failure webhook.
+    """
+    marked = []
+    for message in event['Records']:
+        try:
+            invocation = json.loads(message['body'])
+        except (KeyError, ValueError):
+            print(f"Skipping unreadable failure message {message.get('messageId')}")
+            continue
+
+        reason = failure_reason(invocation)
+        payload = invocation.get('requestPayload') or {}
+        for record in payload.get('Records') or []:
+            key = unquote_plus(((record.get('s3') or {}).get('object') or {}).get('key', ''))
+            job_id = job_id_from_upload_key(key)
+            if not job_id:
+                continue
+            try:
+                jobs_table.update_item(
+                    Key={'job_id': job_id},
+                    UpdateExpression="set #status = :failed, #error = :error, updated_at = :updated_at",
+                    ConditionExpression="attribute_exists(job_id) AND NOT #status IN (:failed, :completed)",
+                    ExpressionAttributeNames={'#status': 'status', '#error': 'error'},
+                    ExpressionAttributeValues={
+                        ':failed': 'failed',
+                        ':completed': 'completed',
+                        ':error': f"Processing stopped: {reason}",
+                        ':updated_at': int(time.time()),
+                    },
+                )
+            except Exception as e:
+                code = (getattr(e, 'response', None) or {}).get('Error', {}).get('Code')
+                if code == 'ConditionalCheckFailedException':
+                    print(f"Job {job_id} was already finished; no change")
+                else:
+                    print(f"Could not mark job {job_id} failed: {type(e).__name__}")
+                continue
+
+            print(f"Marked job {job_id} failed: {reason}")
+            notify_job(job_id, EVENT_FAILED, context=context, error='Document processing failed')
+            marked.append(job_id)
+
+    return {'statusCode': 200, 'body': json.dumps({'failed_jobs': marked})}
 
 def handle_direct_invocation(event):
     """Handle direct Lambda invocation"""

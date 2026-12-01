@@ -5,8 +5,8 @@ Description: PDF Processor Application
 # Global parameters and settings
 Globals:
   Function:
-    Timeout: 300  # 5 minutes
-    MemorySize: 3008  # Loading torch and MinerU alone uses about 1 GB
+    Timeout: 900  # Lambda maximum. OCR of a scanned 3-page PDF took over 3 minutes at 3008 MB.
+    MemorySize: 3008  # This account's current cap. Lambda allows up to 10240 once AWS raises it.
     Environment:
       Variables:
         # Use the name, not !Ref, to avoid a cycle with the S3 trigger
@@ -14,6 +14,9 @@ Globals:
         TEXT_BUCKET: !Ref TextBucket
         SUMMARY_BUCKET: !Ref SummaryBucket
         JOBS_TABLE: !Ref JobsTable
+        # Scanned PDFs: RapidOCR peaked at 1.2 GB on a 3-page scan. MinerU OCR keeps the
+        # layout but peaked near 6.4 GB, more than this account's 3008 MB limit.
+        OCR_ENGINE: rapidocr
         # Formula recognition is slow on CPU; enable it for math-heavy documents
         MINERU_FORMULA_ENABLE: 'false'
         LLM_PROVIDER: !Ref LlmProvider
@@ -99,7 +102,18 @@ Resources:
       # A failed job is final, so document.failed is never followed by a retry
       EventInvokeConfig:
         MaximumRetryAttempts: 0
+        # Running out of memory or time skips the handler's own error handling,
+        # so failed S3 invocations go to this queue and the job is marked failed
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt FailedInvocationsQueue.Arn
       Events:
+        FailedInvocations:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt FailedInvocationsQueue.Arn
+            BatchSize: 1
         ApiUpload:
           Type: HttpApi
           Properties:
@@ -133,6 +147,14 @@ Resources:
     Metadata:
       Dockerfile: Dockerfile
       DockerContext: .
+
+  # Failed asynchronous invocations (out of memory, timeout, crash)
+  FailedInvocationsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      # Must be at least the function timeout for an SQS event source
+      VisibilityTimeout: 900
+      MessageRetentionPeriod: 345600  # 4 days
 
   # DynamoDB Table for tracking jobs
   JobsTable:
