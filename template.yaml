@@ -14,8 +14,9 @@ Globals:
         TEXT_BUCKET: !Ref TextBucket
         SUMMARY_BUCKET: !Ref SummaryBucket
         JOBS_TABLE: !Ref JobsTable
-        # Scanned PDFs: RapidOCR peaked at 1.2 GB on a 3-page scan. MinerU OCR keeps the
-        # layout but peaked near 6.4 GB, more than this account's 3008 MB limit.
+        # Engines that fit this account's 3008 MB limit. MinerU keeps the layout, but
+        # used 3000 MB on a 6-page text PDF and about 6.4 GB on a 3-page scan.
+        TEXT_ENGINE: pymupdf
         OCR_ENGINE: rapidocr
         # Formula recognition is slow on CPU; enable it for math-heavy documents
         MINERU_FORMULA_ENABLE: 'false'
@@ -145,6 +146,7 @@ Resources:
                   - Name: suffix
                     Value: .pdf
     Metadata:
+      # Dockerfile.mineru adds MinerU for TEXT_ENGINE/OCR_ENGINE=mineru (needs more memory)
       Dockerfile: Dockerfile
       DockerContext: .
 

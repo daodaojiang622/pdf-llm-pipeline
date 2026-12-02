@@ -1,14 +1,17 @@
 """Text extraction from PDFs.
 
-PDFs with a text layer go through MinerU, which keeps the layout (headings,
-lists, reading order). Scanned PDFs need OCR, and the engine is chosen with
-OCR_ENGINE:
+Two settings choose the engines. The defaults fit a 3008 MB Lambda; the
+mineru options keep the layout (headings, lists, reading order) but need
+more memory.
 
+TEXT_ENGINE, for PDFs with a text layer:
+- pymupdf (default): reads the text layer directly. Seconds, under 200 MB.
+- mineru: MinerU layout analysis. A 6-page form took 405 s and 3000 MB.
+
+OCR_ENGINE, for scanned PDFs:
 - rapidocr (default): renders each page with PyMuPDF and reads it with
-  RapidOCR (ONNX Runtime). It peaks well under 1 GB, so it fits a 3008 MB
-  Lambda, but the output is plain lines of text without layout.
-- mineru: MinerU's own OCR pipeline (PaddleOCR). It keeps the layout but
-  peaked near 6.4 GB on a 3-page scan, so it needs a larger memory limit.
+  RapidOCR (ONNX Runtime). A 3-page scan peaked at 1.3 GB.
+- mineru: MinerU's OCR pipeline (PaddleOCR). The same scan peaked near 6.4 GB.
 """
 
 import os
@@ -30,6 +33,7 @@ SCANNED_MAX_CHARS_PER_PAGE = 50
 # Render resolution for RapidOCR. 200 DPI reads small form text reliably.
 RAPIDOCR_DPI = 200
 
+TEXT_ENGINES = ("pymupdf", "mineru")
 OCR_ENGINES = ("rapidocr", "mineru")
 
 _rapidocr_engine = None
@@ -44,12 +48,22 @@ def _formula_enabled():
     return os.environ.get("MINERU_FORMULA_ENABLE", "false").lower() == "true"
 
 
+def _engine_setting(name, choices):
+    """Read an engine setting; the first choice is the default."""
+    engine = os.environ.get(name, choices[0]).strip().lower()
+    if engine not in choices:
+        raise ValueError(f"{name} must be one of {', '.join(choices)}, not {engine!r}")
+    return engine
+
+
+def _text_engine():
+    """The engine for PDFs with a text layer, from TEXT_ENGINE (default pymupdf)."""
+    return _engine_setting("TEXT_ENGINE", TEXT_ENGINES)
+
+
 def _ocr_engine():
     """The OCR engine for scanned PDFs, from OCR_ENGINE (default rapidocr)."""
-    engine = os.environ.get("OCR_ENGINE", "rapidocr").strip().lower()
-    if engine not in OCR_ENGINES:
-        raise ValueError(f"OCR_ENGINE must be one of {', '.join(OCR_ENGINES)}, not {engine!r}")
-    return engine
+    return _engine_setting("OCR_ENGINE", OCR_ENGINES)
 
 
 def _is_scanned(pdf_path):
@@ -154,19 +168,25 @@ def _extract_text(pdf_path):
     """
     Extract text from a PDF (local path or S3 URI).
 
-    Scanned PDFs use RapidOCR unless OCR_ENGINE=mineru. Everything else goes
-    through MinerU, with plain PyMuPDF extraction if MinerU fails.
+    TEXT_ENGINE and OCR_ENGINE choose the engine for text-layer and scanned
+    PDFs. MinerU falls back to plain PyMuPDF extraction if it fails, and files
+    PyMuPDF cannot open take the text-layer path, which reports the error.
     """
     print(f"Processing PDF: {pdf_path}")
-    engine = _ocr_engine()
+    text_engine = _text_engine()
+    ocr_engine = _ocr_engine()
 
     # If PDF path is S3 URI, download to temp file
     local_pdf_path = download_to_temp(pdf_path)
 
     try:
-        if engine == "rapidocr" and _is_scanned(local_pdf_path):
+        engine = ocr_engine if _is_scanned(local_pdf_path) else text_engine
+        if engine == "rapidocr":
             print("Scanned PDF: using RapidOCR")
             return _extract_with_rapidocr(local_pdf_path)
+        if engine == "pymupdf":
+            print("Text-layer PDF: using PyMuPDF")
+            return _extract_with_pymupdf(local_pdf_path)
         return _extract_with_mineru(pdf_path, local_pdf_path)
     finally:
         # Delete temporary file if we created one
@@ -283,61 +303,21 @@ def _extract_with_mineru(pdf_path, local_pdf_path):
     except Exception as e:
         print(f"Error extracting text with MinerU: {e}")
         # Fall back to basic text extraction if MinerU fails
-        return _fallback_text_extraction(local_pdf_path)
+        return _extract_with_pymupdf(local_pdf_path)
 
-def _fallback_text_extraction(pdf_path):
-    """
-    Fallback method for text extraction if MinerU fails
-    
-    Args:
-        pdf_path (str): Path to the PDF file
-        
-    Returns:
-        str: Extracted text from the PDF using basic methods
+def _extract_with_pymupdf(pdf_path):
+    """Read the PDF's text layer with PyMuPDF.
+
+    This is the default for text-layer PDFs and the fallback when MinerU fails.
+    Raises ExtractionError when the file cannot be opened or read.
     """
     try:
         import fitz  # PyMuPDF
-        print("Using fallback text extraction with PyMuPDF")
-        extracted_text = ""
-        
-        # Create fallback temporary directory
-        with tempfile.TemporaryDirectory() as fallback_dir:
-            document_id = os.path.splitext(os.path.basename(pdf_path))[0]
-            
-            # Open the PDF
-            doc = fitz.open(pdf_path)
-            
-            # Process each page
-            for page_num, page in enumerate(doc):
-                print(f"Processing page {page_num + 1}/{len(doc)}")
-                
-                # Extract text directly
-                text = page.get_text()
-                extracted_text += text + "\n\n"
-                
-                # Save individual page text
-                page_file = os.path.join(fallback_dir, f"page_{page_num+1}.txt")
-                with open(page_file, "w", encoding="utf-8") as f:
-                    f.write(text)
-            
-            # Close the document
-            doc.close()
-            
-            # Save full text to fallback directory
-            full_text_path = os.path.join(fallback_dir, f"{document_id}_full_text.txt")
-            with open(full_text_path, "w", encoding="utf-8") as f:
-                f.write(extracted_text)
-                
-            # If running in Lambda, store extracted text to S3
-            if 'AWS_LAMBDA_FUNCTION_NAME' in os.environ and pdf_path.startswith('s3://'):
-                parts = pdf_path[5:].split('/', 1)
-                bucket = parts[0]
-                output_prefix = f"output/{document_id}/fallback"
-                s3_text_path = f"s3://{bucket}/{output_prefix}/{document_id}_full_text.txt"
-                write_file(s3_text_path, extracted_text, "text/plain")
-            
-            print(f"Saved fallback extraction to temporary directory")
-            return extracted_text.strip()
+
+        with fitz.open(pdf_path) as doc:
+            print(f"PyMuPDF: reading {doc.page_count} pages")
+            pages = [page.get_text() for page in doc]
+        return "\n\n".join(pages).strip()
     except Exception as e:
-        print(f"Fallback extraction also failed: {e}")
+        print(f"PyMuPDF extraction failed: {e}")
         raise ExtractionError(f"Could not read the PDF: {e}") from e

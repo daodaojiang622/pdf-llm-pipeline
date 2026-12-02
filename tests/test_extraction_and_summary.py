@@ -1,7 +1,8 @@
 """Failure handling for the extraction and summary steps.
 
-Extraction tests run the real PyMuPDF fallback against the committed samples,
-with MinerU stubbed out, so they need PyMuPDF installed (it is in the image).
+Extraction tests run real PyMuPDF (and RapidOCR, when installed) against the
+committed samples, with MinerU stubbed to fail, so they need PyMuPDF installed
+(it is in the image).
 """
 
 import importlib
@@ -89,15 +90,22 @@ class LineGroupingTests(unittest.TestCase):
     def test_no_results_give_empty_text(self):
         self.assertEqual(self.ocr._lines_from_boxes(None), "")
 
-    def test_engine_setting(self):
+    def test_engine_settings(self):
         with mock.patch.dict(os.environ):
             os.environ.pop("OCR_ENGINE", None)
+            os.environ.pop("TEXT_ENGINE", None)
             self.assertEqual(self.ocr._ocr_engine(), "rapidocr")
+            self.assertEqual(self.ocr._text_engine(), "pymupdf")
             os.environ["OCR_ENGINE"] = " MinerU "
+            os.environ["TEXT_ENGINE"] = "mineru"
             self.assertEqual(self.ocr._ocr_engine(), "mineru")
+            self.assertEqual(self.ocr._text_engine(), "mineru")
             os.environ["OCR_ENGINE"] = "tesseract"
+            os.environ["TEXT_ENGINE"] = "rapidocr"
             with self.assertRaises(ValueError):
                 self.ocr._ocr_engine()
+            with self.assertRaises(ValueError):
+                self.ocr._text_engine()
 
 
 @unittest.skipUnless(HAS_FITZ, "PyMuPDF is not installed")
@@ -111,16 +119,30 @@ class ExtractionTests(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("OCR_ENGINE", None)
+        os.environ.pop("TEXT_ENGINE", None)
 
-    def test_text_pdf_returns_text(self):
-        text = self.ocr.extract_text_from_pdf(sample("irs-w9", "fw9.pdf"))
+    def test_text_pdf_uses_pymupdf_by_default(self):
+        with mock.patch.object(self.ocr, "_extract_with_mineru") as mineru, \
+                mock.patch.object(self.ocr, "_extract_with_rapidocr") as rapidocr:
+            text = self.ocr.extract_text_from_pdf(sample("irs-w9", "fw9.pdf"))
+        mineru.assert_not_called()
+        rapidocr.assert_not_called()
         self.assertIn("W-9", text)
         self.assertGreater(len(text), 1000)
 
-    def test_text_pdf_does_not_use_rapidocr(self):
-        with mock.patch.object(self.ocr, "_extract_with_rapidocr") as rapidocr:
+    def test_text_engine_mineru_uses_mineru(self):
+        os.environ["TEXT_ENGINE"] = "mineru"
+        with mock.patch.object(
+            self.ocr, "_extract_with_mineru", return_value="# Form W-9 " * 5
+        ) as mineru:
             self.ocr.extract_text_from_pdf(sample("irs-w9", "fw9.pdf"))
-        rapidocr.assert_not_called()
+        mineru.assert_called_once()
+
+    def test_failed_mineru_falls_back_to_pymupdf(self):
+        os.environ["TEXT_ENGINE"] = "mineru"
+        text = self.ocr.extract_text_from_pdf(sample("irs-w9", "fw9.pdf"))
+        self.assertIn("W-9", text)
+        self.assertGreater(len(text), 1000)
 
     def test_scanned_detection(self):
         self.assertTrue(self.ocr._is_scanned(sample("generated", "scanned-fw9-p1-3.pdf")))
@@ -138,6 +160,7 @@ class ExtractionTests(unittest.TestCase):
         self.assertIn("Taxpayer", text)
 
     def test_scanned_pdf_without_ocr_raises(self):
+        # MinerU fails in these tests, and the scan has no text layer to fall back on
         os.environ["OCR_ENGINE"] = "mineru"
         with self.assertRaises(self.ocr.ExtractionError) as caught:
             self.ocr.extract_text_from_pdf(sample("generated", "scanned-fw9-p1-3.pdf"))

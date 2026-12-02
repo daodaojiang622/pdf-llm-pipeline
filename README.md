@@ -21,8 +21,10 @@ This application allows users to upload PDF documents, extract text using OCR, a
 ```plaintext
 PDF-PROCESSOR
 ├── README.md                # Project documentation
-├── Dockerfile             # Dockerfile for containerization
-├── requirements.txt          # Python dependencies
+├── Dockerfile                # Default Lambda image (PyMuPDF and RapidOCR)
+├── Dockerfile.mineru         # Larger image with MinerU
+├── requirements.txt          # Python dependencies for the default image
+├── requirements-mineru.txt   # Python dependencies for the MinerU image
 ├── deploy.sh                 # Deployment script
 ├── lambda_handler.py          # AWS Lambda function handler
 ├── template.yml             # AWS SAM template for Lambda deployment
@@ -48,7 +50,6 @@ PDF-PROCESSOR
    │   ├── storage_service.py # Storage service for file handling
    │   ├── message_service.py # Message service for queue handling
    │   └── webhook_dispatcher.py # Signed webhook delivery
-   ├── detectron2/           # Detectron2 models and configurations
 
 ```
 
@@ -68,24 +69,26 @@ chmod +x deploy.sh
 
 ## Text extraction
 
-PDFs with a text layer go through MinerU (`magic-pdf` 1.2.2), which keeps headings, lists and reading order. If MinerU fails, PyMuPDF reads the embedded text layer instead. A job fails when neither returns usable text.
+A PDF counts as scanned when its text layer averages under 50 characters a page. Two settings choose the engine for each kind, and a job fails when no usable text comes back:
 
-Scanned PDFs need OCR. `OCR_ENGINE` chooses how:
+| Setting | Engine | How it works | Measured on Lambda at 3008 MB | Output |
+| --- | --- | --- | --- | --- |
+| `TEXT_ENGINE` | `pymupdf` (default) | Reads the embedded text layer | Seconds, low memory | Plain text |
+| `TEXT_ENGINE` | `mineru` | MinerU (`magic-pdf` 1.2.2) layout analysis | 6-page form: 405 s, 3000 MB | Markdown with headings and reading order |
+| `OCR_ENGINE` | `rapidocr` (default) | PyMuPDF renders each page at 200 DPI, and RapidOCR (ONNX Runtime) reads it | 3-page scan: 93 s, 1344 MB | Lines of text |
+| `OCR_ENGINE` | `mineru` | MinerU's OCR pipeline (PaddleOCR) | 3-page scan: out of memory (about 6.4 GB in a local test) | Markdown with layout |
 
-| `OCR_ENGINE` | How it works | Peak memory, 3-page scan | Output |
-| --- | --- | --- | --- |
-| `rapidocr` (default) | PyMuPDF renders each page at 200 DPI, and RapidOCR (ONNX Runtime) reads it | 1.2 GB | Lines of text, no layout |
-| `mineru` | MinerU's OCR pipeline (PaddleOCR) | about 6.4 GB | Markdown with layout |
-
-The deployed stack uses `rapidocr`. New AWS accounts are limited to 3008 MB of Lambda memory, and MinerU's OCR ran out of memory at that limit. RapidOCR pages are processed one at a time, and torch is never loaded. With a 10,240 MB limit, `mineru` gives better structured output. Documents that need more than Lambda offers could run OCR as an ECS Fargate task instead.
+The deployed stack uses the defaults. New AWS accounts are limited to 3008 MB of Lambda memory, and MinerU either ran out of memory or came within 8 MB of the limit. The defaults never load torch. The text goes to an LLM for summarizing, so losing the layout costs little. With a 10,240 MB limit, the `mineru` engines give better structured output, and documents that need more than Lambda offers could run as an ECS Fargate task instead. If MinerU fails, PyMuPDF reads the text layer instead.
 
 If an invocation runs out of memory or time, Lambda sends it to an SQS queue (the function's on-failure destination). The function reads that queue, marks the job `failed`, and sends `document.failed`. Jobs that already finished are left unchanged.
 
-The Docker build downloads the models into `/opt/mineru`, because Lambda can only write to `/tmp`. Model revisions are pinned in [mineru/download_models.py](mineru/download_models.py), and the configuration is in [mineru/magic-pdf.json](mineru/magic-pdf.json). The build also runs OCR on a scanned sample, and fails if no text comes back.
+### Images
 
-Formula recognition is slow on CPU, so it is off by default. Set `MINERU_FORMULA_ENABLE=true` to turn it on. Table recognition is disabled, and its models are not in the image.
+The default [Dockerfile](Dockerfile) holds only what the default engines need: 0.39 GB compressed, and it builds in under a minute. [Dockerfile.mineru](Dockerfile.mineru) adds torch, detectron2 and the MinerU models: 4.3 GB compressed, with a much longer build. To use the `mineru` engines on Lambda, set `Dockerfile: Dockerfile.mineru` under the function's `Metadata` in [template.yaml](template.yaml), set `TEXT_ENGINE` or `OCR_ENGINE` to `mineru`, and raise `MemorySize` (MinerU OCR needs about 6.4 GB).
 
-Outside the image, MinerU has no configuration, so local runs use the PyMuPDF fallback.
+The MinerU image downloads its models into `/opt/mineru` at build time, because Lambda can only write to `/tmp`. Model revisions are pinned in [mineru/download_models.py](mineru/download_models.py), and the configuration is in [mineru/magic-pdf.json](mineru/magic-pdf.json). The build also runs OCR on a scanned sample, and fails if no text comes back. Formula recognition is slow on CPU, so it is off by default. Set `MINERU_FORMULA_ENABLE=true` to turn it on. Table recognition is disabled, and its models are not in the image.
+
+Outside the MinerU image, MinerU is not installed or configured, so local runs with `mineru` engines fall back to PyMuPDF.
 
 ## Webhooks
 
