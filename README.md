@@ -69,6 +69,43 @@ chmod +x deploy.sh
 ./deploy.sh
 ```
 
+## API
+
+The deployed stack serves these routes from API Gateway. `API` below is the `ApiEndpoint` output that `deploy.sh` prints.
+
+| Route | Purpose |
+| --- | --- |
+| `POST /uploads` | Create a job and get a presigned S3 upload for its PDF (up to `MAX_UPLOAD_MB`, default 50 MB) |
+| `POST /upload` | Send a small PDF as the request body (about 4.5 MB at most) |
+| `GET /status/{id}` | Job status: `awaiting_upload`, `uploaded`, `ocr_processing`, `ocr_completed`, `completed` or `failed` |
+| `GET /summary/{id}` | The summary, once the job is `completed` |
+
+### Uploading a PDF
+
+Lambda accepts requests of up to 6 MB, and API Gateway base64-encodes binary bodies, so `POST /upload` only fits PDFs of about 4.5 MB. `POST /uploads` avoids the limit: the API returns a presigned S3 POST, and the PDF goes straight to S3. S3 rejects files that are larger than the limit or not `application/pdf`. The upload form is valid for 15 minutes, and DynamoDB deletes the job a day later if no PDF arrives.
+
+```
+# 1. Create the job. The webhook header is optional.
+curl -s -X POST "$API/uploads" -H "X-Webhook-Url: https://example.com/hooks/pdf" > job.json
+
+# 2. Upload the PDF to S3: every field from upload.fields, then the file last
+python3 - job.json document.pdf <<'PY'
+import json, subprocess, sys
+job = json.load(open(sys.argv[1]))
+fields = [arg for name, value in job["upload"]["fields"].items()
+          for arg in ("--form-string", f"{name}={value}")]
+subprocess.run(["curl", "-s", "-f", *fields, "-F", f"file=@{sys.argv[2]}",
+                job["upload"]["url"]], check=True)
+print(job["job_id"])
+PY
+
+# 3. Poll, then fetch the summary
+curl -s "$API/status/<job_id>"
+curl -s "$API/summary/<job_id>"
+```
+
+Processing is limited by Lambda's 900-second timeout. Text-layer PDFs take seconds. Scanned PDFs take about 20 seconds a page, so a scan of more than about 35 pages times out and the job is marked `failed`.
+
 ## Text extraction
 
 A PDF counts as scanned when its text layer averages under 50 characters a page. Two settings choose the engine for each kind, and a job fails when no usable text comes back:
@@ -98,7 +135,7 @@ The application can send a `POST` request when a document finishes processing.
 
 Set `WEBHOOK_SECRET` to enable delivery. Choose the destination in one of these ways:
 
-- Lambda API: send an `X-Webhook-Url` header with `POST /upload`.
+- Lambda API: send an `X-Webhook-Url` header with `POST /uploads` or `POST /upload`.
 - Flask app: include a `webhookUrl` form field with the upload.
 - Fallback: set `DEFAULT_WEBHOOK_URL`.
 

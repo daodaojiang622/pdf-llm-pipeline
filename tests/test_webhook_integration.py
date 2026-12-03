@@ -155,6 +155,77 @@ class LambdaWorkerTests(unittest.TestCase):
         )
 
 
+class PresignedUploadTests(unittest.TestCase):
+    def setUp(self):
+        self.handler = load_handler()
+        self.handler.s3 = mock.MagicMock()
+        self.handler.s3.generate_presigned_post.return_value = {
+            "url": "https://pdfs.s3.amazonaws.com/",
+            "fields": {"key": "uploads/x/x.pdf", "policy": "p", "Content-Type": "application/pdf"},
+        }
+        self.handler.jobs_table = mock.MagicMock()
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("MAX_UPLOAD_MB", None)
+
+    def request(self, headers=None):
+        return self.handler.lambda_handler(
+            {
+                "routeKey": "POST /uploads",
+                "requestContext": {"http": {"method": "POST"}},
+                "headers": headers or {},
+            },
+            None,
+        )
+
+    def test_returns_presigned_post_and_creates_job(self):
+        response = self.request({"X-Webhook-Url": URL})
+        self.assertEqual(response["statusCode"], 200)
+        body = json.loads(response["body"])
+        self.assertEqual(body["status"], "awaiting_upload")
+        self.assertEqual(body["upload"]["url"], "https://pdfs.s3.amazonaws.com/")
+        self.assertEqual(body["max_bytes"], 50 * 1024 * 1024)
+
+        item = self.handler.jobs_table.put_item.call_args.kwargs["Item"]
+        self.assertEqual(item["job_id"], body["job_id"])
+        self.assertEqual(item["status"], "awaiting_upload")
+        self.assertEqual(item["webhook_url"], URL)
+        self.assertGreater(item["expires_at"], item["created_at"])
+
+        presign = self.handler.s3.generate_presigned_post.call_args.kwargs
+        job_id = body["job_id"]
+        self.assertEqual(presign["Key"], f"uploads/{job_id}/{job_id}.pdf")
+        self.assertIn(["content-length-range", 1, 50 * 1024 * 1024], presign["Conditions"])
+        self.assertIn({"Content-Type": "application/pdf"}, presign["Conditions"])
+        self.assertEqual(presign["ExpiresIn"], 900)
+
+    def test_upload_limit_setting(self):
+        os.environ["MAX_UPLOAD_MB"] = "5"
+        self.request()
+        conditions = self.handler.s3.generate_presigned_post.call_args.kwargs["Conditions"]
+        self.assertIn(["content-length-range", 1, 5 * 1024 * 1024], conditions)
+
+    def test_rejects_unsafe_webhook_url_before_creating_job(self):
+        response = self.request({"x-webhook-url": "https://169.254.169.254/"})
+        self.assertEqual(response["statusCode"], 400)
+        self.handler.jobs_table.put_item.assert_not_called()
+        self.handler.s3.generate_presigned_post.assert_not_called()
+
+    def test_processing_clears_expiry(self):
+        handler = load_handler()
+        handler.s3 = mock.MagicMock()
+        handler.jobs_table = mock.MagicMock()
+        handler.jobs_table.get_item.return_value = {"Item": {"job_id": "job-1"}}
+        handler.extract_text_from_pdf = mock.Mock(return_value="text")
+        handler.generate_summary = mock.Mock(return_value="summary")
+        with mock.patch.object(handler, "notify_job_outcome"):
+            handler.handle_s3_event(s3_event(), None)
+        first_update = handler.jobs_table.update_item.call_args_list[0].kwargs
+        self.assertEqual(first_update["ExpressionAttributeValues"][":status"], "ocr_processing")
+        self.assertIn("remove expires_at", first_update["UpdateExpression"])
+
+
 def failed_invocation_event(job_id="job-1", error_type="Runtime.OutOfMemory"):
     """An SQS event carrying Lambda's record of a failed async S3 invocation."""
     record = {

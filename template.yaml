@@ -18,6 +18,9 @@ Globals:
         # used 3000 MB on a 6-page text PDF and about 6.4 GB on a 3-page scan.
         TEXT_ENGINE: pymupdf
         OCR_ENGINE: rapidocr
+        # Largest PDF accepted by POST /uploads. Scans take about 20 s a page, so
+        # a scan over about 35 pages would hit the 900 s timeout anyway.
+        MAX_UPLOAD_MB: '50'
         # Formula recognition is slow on CPU; enable it for math-heavy documents
         MINERU_FORMULA_ENABLE: 'false'
         LLM_PROVIDER: !Ref LlmProvider
@@ -115,6 +118,12 @@ Resources:
           Properties:
             Queue: !GetAtt FailedInvocationsQueue.Arn
             BatchSize: 1
+        ApiUploadRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PDFProcessorApi
+            Path: /uploads
+            Method: post
         ApiUpload:
           Type: HttpApi
           Properties:
@@ -170,6 +179,10 @@ Resources:
       KeySchema:
         - AttributeName: job_id
           KeyType: HASH
+      # Removes jobs whose presigned upload was never used
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
 
   # S3 Buckets
   PDFBucket:

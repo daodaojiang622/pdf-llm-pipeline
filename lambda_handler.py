@@ -36,6 +36,11 @@ jobs_table = dynamodb.Table(os.environ.get('JOBS_TABLE', 'pdf-processor-jobs'))
 # Time reserved after webhook retries so Lambda can exit cleanly
 WEBHOOK_SHUTDOWN_RESERVE_MS = 5000
 
+# Presigned uploads: how long the upload form is valid, and how long a job
+# whose PDF never arrives is kept
+UPLOAD_URL_EXPIRY_SECONDS = 900
+UNUSED_UPLOAD_JOB_TTL_SECONDS = 24 * 60 * 60
+
 def extract_text_from_pdf(pdf_path):
     """Import the OCR service only when a PDF is processed.
 
@@ -134,7 +139,9 @@ def handle_api_gateway_event(event):
     route_key = event.get('routeKey', '')
     
     # Handle different routes
-    if route_key == 'POST /upload':
+    if route_key == 'POST /uploads':
+        return handle_upload_request(event)
+    elif route_key == 'POST /upload':
         return handle_pdf_upload(event)
     elif route_key.startswith('GET /status/'):
         job_id = event.get('pathParameters', {}).get('id')
@@ -153,9 +160,79 @@ def handle_api_gateway_event(event):
             })
         }
 
+def json_response(status_code, body):
+    return {
+        'statusCode': status_code,
+        'headers': {'Content-Type': 'application/json'},
+        'body': json.dumps(body),
+    }
+
+def max_upload_bytes():
+    """Largest PDF accepted by presigned uploads, from MAX_UPLOAD_MB (default 50)."""
+    return int(float(os.environ.get('MAX_UPLOAD_MB', '50')) * 1024 * 1024)
+
+def handle_upload_request(event):
+    """Create a job and return a presigned S3 POST for uploading its PDF.
+
+    The PDF goes straight to S3, so it is not limited by the 6 MB Lambda
+    request limit. S3 enforces the size limit and content type, and the
+    upload triggers processing like any other file under uploads/.
+    """
+    webhook_url = get_request_webhook_url(event)
+    if webhook_url:
+        try:
+            validate_webhook_url(webhook_url)
+        except WebhookUrlError as e:
+            return json_response(400, {'error': f'Invalid webhook URL: {e}'})
+
+    import uuid
+
+    job_id = str(uuid.uuid4())
+    pdf_key = f"uploads/{job_id}/{job_id}.pdf"
+    max_bytes = max_upload_bytes()
+    now = int(time.time())
+
+    job_item = {
+        'job_id': job_id,
+        'status': 'awaiting_upload',
+        'pdf_path': f"s3://{PDF_BUCKET}/{pdf_key}",
+        'filename': f"{job_id}.pdf",
+        'created_at': now,
+        'updated_at': now,
+        # DynamoDB deletes the job if the PDF never arrives; processing removes this
+        'expires_at': now + UNUSED_UPLOAD_JOB_TTL_SECONDS,
+    }
+    if webhook_url:
+        job_item['webhook_url'] = webhook_url
+    jobs_table.put_item(Item=job_item)
+
+    upload = s3.generate_presigned_post(
+        Bucket=PDF_BUCKET,
+        Key=pdf_key,
+        Fields={'Content-Type': 'application/pdf'},
+        Conditions=[
+            {'Content-Type': 'application/pdf'},
+            ['content-length-range', 1, max_bytes],
+        ],
+        ExpiresIn=UPLOAD_URL_EXPIRY_SECONDS,
+    )
+
+    return json_response(200, {
+        'job_id': job_id,
+        'status': 'awaiting_upload',
+        'upload': {'url': upload['url'], 'fields': upload['fields']},
+        'expires_in': UPLOAD_URL_EXPIRY_SECONDS,
+        'max_bytes': max_bytes,
+        'message': 'POST the PDF to upload.url as multipart/form-data: every field in '
+                   'upload.fields, then the file as the last field, named "file".',
+    })
+
 def handle_pdf_upload(event):
-    """Handle PDF upload via API Gateway"""
-    
+    """Upload a small PDF in the request body (under about 4.5 MB after base64).
+
+    Larger files use POST /uploads, which returns a presigned S3 upload.
+    """
+
     # Check if we have a body
     if not event.get('body'):
         return {
@@ -408,7 +485,8 @@ def handle_s3_event(event, context=None):
         Key={
             'job_id': job_id
         },
-        UpdateExpression="set #status = :status, updated_at = :updated_at",
+        # The PDF arrived, so the job no longer expires as an unused upload
+        UpdateExpression="set #status = :status, updated_at = :updated_at remove expires_at",
         ExpressionAttributeNames={
             '#status': 'status'
         },
