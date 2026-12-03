@@ -2,71 +2,130 @@
 
 [![CI](https://github.com/daodaojiang622/pdf-llm-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/daodaojiang622/pdf-llm-pipeline/actions/workflows/ci.yml)
 
-This application allows users to upload PDF documents, extract text using OCR, and generate summaries using an LLM (Google Gemini by default, or xAI Grok).
+A serverless pipeline that turns PDFs into LLM summaries. Upload a PDF to the API, and an AWS Lambda function extracts its text (running OCR on scanned pages), summarizes it with Google Gemini (or xAI Grok), stores the results, and notifies you with a signed webhook.
 
-## Features
+## Architecture
 
-- PDF document upload
-- Text extraction using OCR (Magic_pdf / MinerU)
-- Text summarization using Google Gemini or xAI Grok, chosen with `LLM_PROVIDER`
-- Simple web interface for uploading and viewing results
-- Asynchronous processing with a message queue system
-- Amazon S3 storage for documents, extracted text, and summaries
-- Docker support for easy deployment
-- DynamoDB for storing metadata and processing status
-- Amazon SQS for message queuing
-- AWS Lambda for serverless processing
-- HMAC-signed webhook notifications with automatic retries
+```mermaid
+flowchart LR
+    Client([Client])
+    Hook([Your webhook endpoint])
+    Gemini[Gemini API]
 
-## Project Structure
+    subgraph AWS["AWS, deployed with SAM"]
+        API[API Gateway]
+        Fn["Lambda function<br/>(container image)"]
+        PDFs[("S3: PDFs")]
+        Results[("S3: texts and summaries")]
+        Jobs[("DynamoDB: jobs")]
+        Failed[["SQS: failed invocations"]]
+    end
+
+    Client -- "1. POST /uploads" --> API --> Fn
+    Fn -- "create job" --> Jobs
+    Fn -. "2. presigned upload form" .-> Client
+    Client -- "3. upload PDF" --> PDFs
+    PDFs -- "4. object created" --> Fn
+    Fn -- "5. text and summary" --> Results
+    Fn -- "summarize" --> Gemini
+    Fn -- "6. signed webhook" --> Hook
+    Fn -. "out of memory or timeout" .-> Failed -. "mark job failed" .-> Fn
+```
+
+1. The client asks for an upload. The function creates a job in DynamoDB.
+2. It returns a presigned S3 form, so the PDF never passes through Lambda's 6 MB request limit.
+3. The client uploads the PDF straight to S3, which enforces the size limit and content type.
+4. The upload triggers the same function asynchronously. It reads the text layer with PyMuPDF, or runs RapidOCR on scanned pages.
+5. It stores the text, summarizes it with Gemini, and stores the summary.
+6. It sends a `document.summarized` or `document.failed` webhook, signed with HMAC-SHA256 and retried with backoff.
+
+The client can also poll `GET /status/{id}` and fetch `GET /summary/{id}`. If the function runs out of memory or time, Lambda sends the invocation to an SQS queue, and the function marks the job failed from there.
+
+One function handles the API, S3 and SQS events, so there is one image to build and deploy.
+
+## Design decisions
+
+- **Engines chosen by measurement.** New AWS accounts are limited to 3008 MB of Lambda memory. MinerU ran out of memory on scans, so the defaults are PyMuPDF and RapidOCR, which peak near 1.3 GB. See [Text extraction](#text-extraction).
+- **Small image.** The default image holds only what those engines need: 0.46 GB compressed, against 4.3 GB with MinerU.
+- **Uploads go straight to S3.** Presigned uploads avoid the Lambda request limit. See [API](#api).
+- **Every job ends.** Errors, crashes, timeouts and out-of-memory all leave the job `failed` and send one `document.failed` webhook.
+- **Safe webhooks.** Payloads are signed, retried with full-jitter backoff, and deduplicated by a stable event ID. URLs must be public HTTPS, and are checked again at connect time to block DNS rebinding. See [Webhooks](#webhooks).
+
+## Demo
+
+You need an AWS account, Docker, the [AWS SAM CLI](https://docs.aws.amazon.com/serverless-application-model/latest/developerguide/install-sam-cli.html), and a [Gemini API key](https://aistudio.google.com/apikey).
+
+1. Create `.env` from the example, and set `GEMINI_API_KEY`. Set `WEBHOOK_SECRET` too if you want webhooks.
+
+   ```
+   cp .env.example .env
+   ```
+
+2. Deploy. The script shows the account and region, and asks before it creates anything. It prints the API endpoint at the end.
+
+   ```
+   AWS_PROFILE=your-profile AWS_REGION=us-east-2 ./deploy.sh
+   API=https://xxxxxxxxxx.execute-api.us-east-2.amazonaws.com   # ApiEndpoint from the output
+   ```
+
+3. Summarize the sample IRS Form W-9, which has a text layer. It takes about 10 seconds.
+
+   ```
+   JOB=$(curl -s -X POST "$API/upload" -H "Content-Type: application/pdf" \
+     --data-binary @samples/irs-w9/fw9.pdf | python3 -c 'import sys, json; print(json.load(sys.stdin)["job_id"])')
+   until curl -s "$API/status/$JOB" | grep -qE '"status": "(completed|failed)"'; do sleep 5; done
+   curl -s "$API/summary/$JOB" | python3 -c 'import sys, json; print(json.load(sys.stdin).get("summary"))'
+   ```
+
+4. Run the same commands with `samples/generated/scanned-fw9-p1-3.pdf`, a 3-page scan with no text layer. RapidOCR reads it in about 70 seconds.
+
+5. For PDFs over about 4.5 MB, use the presigned upload in [Uploading a PDF](#uploading-a-pdf).
+
+To receive webhooks, add `-H "X-Webhook-Url: https://your-endpoint"` to the upload. [Headers and verification](#headers-and-verification) shows how to check the signature. A demo costs a few cents at most: Lambda, S3 and DynamoDB usage is small, and Gemini Flash-Lite is inexpensive.
+
+To remove everything, empty the three S3 buckets, then delete the stack. `sam delete` also removes the image repository that `deploy.sh` created.
+
+```
+sam delete --stack-name pdf-processor --region us-east-2
+```
+
+### Without AWS
+
+[pdf_processor/app.py](pdf_processor/app.py) is a Flask web app that runs the same extraction and summary code with local files. Without `GEMINI_API_KEY`, it writes a placeholder summary.
+
+```
+pip install -r requirements.txt
+cd pdf_processor && python app.py   # then open http://localhost:8000
+```
+
+## Project structure
 
 ```plaintext
-PDF-PROCESSOR
-├── README.md                # Project documentation
-├── Dockerfile                # Default Lambda image (PyMuPDF and RapidOCR)
-├── Dockerfile.mineru         # Larger image with MinerU
-├── requirements.txt          # Python dependencies for the default image
-├── requirements-mineru.txt   # Python dependencies for the MinerU image
-├── deploy.sh                 # Deployment script
-├── lambda_handler.py          # AWS Lambda function handler
-├── template.yml             # AWS SAM template for Lambda deployment
-├── update_templates.py       # Script to update HTML templates
-├── update_static_to_s3.py    # Script to update static files to S3
-├── mineru/                   # MinerU config and build-time model download
-├── pdf-processor/
-   ├── __init__.py
-   ├── app.py                 # Main application file
-   ├── config.py              # Configuration settings
-   ├── static/
-   │   ├── css/
-   │   │   └── style.css      # CSS styles for the web interface
-   │   └── js/
-   │       └── main.js        # JavaScript for the web interface
-   ├── templates/
-   │   ├── index.html         # HTML template for the upload page
-   │   └── results.html       # HTML template for displaying results
-   ├── services/
-   │   ├── __init__.py
-   │   ├── ocr_service.py     # OCR service for text extraction
-   │   ├── summary_service.py # Summary service for text summarization
-   │   ├── storage_service.py # Storage service for file handling
-   │   ├── message_service.py # Message service for queue handling
-   │   └── webhook_dispatcher.py # Signed webhook delivery
-
-```
-
-## Installation
-
-1. Install AWS SAM CLI and configure your AWS credentials:
-```
-pip install aws-sam-cli
-aws configure
-```
-
-2. Execute the deployment script to set up the AWS resources:
-```
-chmod +x deploy.sh
-./deploy.sh
+.
+├── lambda_handler.py           # Lambda entry point: API routes, S3 uploads, failed invocations
+├── pdf_processor/
+│   ├── app.py                  # Flask web app for local use
+│   ├── config.py
+│   ├── services/
+│   │   ├── ocr_service.py      # Text extraction: PyMuPDF, RapidOCR, optional MinerU
+│   │   ├── summary_service.py  # Gemini or Grok summaries
+│   │   ├── webhook_dispatcher.py  # Signed webhooks with retries and SSRF checks
+│   │   ├── storage_service.py  # Local and S3 file access
+│   │   └── message_service.py  # Job queue for the Flask app
+│   ├── static/                 # Web app CSS and JavaScript
+│   └── templates/              # Web app HTML
+├── template.yaml               # SAM template: Lambda, API Gateway, S3, DynamoDB, SQS
+├── deploy.sh                   # Build and deploy with SAM
+├── Dockerfile                  # Default Lambda image (PyMuPDF and RapidOCR)
+├── Dockerfile.mineru           # Larger image with MinerU
+├── requirements.txt            # Dependencies for the default image
+├── requirements-mineru.txt     # Dependencies for the MinerU image
+├── mineru/                     # MinerU config and build-time model download
+├── samples/                    # Test PDFs: text, scanned, encrypted, empty, not a PDF
+├── tests/                      # Unit and integration tests
+├── .github/workflows/ci.yml    # Tests, template lint, image build
+├── upload_static_to_s3.py      # Optional: host the web app's static files on S3
+└── update_templates.py         # Optional: point the web app at the API
 ```
 
 ## API
