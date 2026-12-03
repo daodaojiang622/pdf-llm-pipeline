@@ -205,6 +205,16 @@ class DispatchTests(unittest.TestCase):
             wd.dispatch_webhook("https://169.254.169.254/", payload(), SECRET)
         self.post.assert_not_called()
 
+    def test_private_address_at_connect_time_fails_without_retry(self):
+        # A hostname that passes validation but resolves to a private IP (DNS rebinding)
+        blocked = wd.WebhookUrlError("Webhook host resolves to a blocked address")
+        self.post.side_effect = blocked
+        with self.assertRaises(wd.WebhookDeliveryError) as caught:
+            wd.dispatch_webhook(URL, payload(), SECRET)
+        self.assertIs(caught.exception.__cause__, blocked)
+        self.assertEqual(self.post.call_count, 1)
+        self.sleep.assert_not_called()
+
 
 class NotifyTests(unittest.TestCase):
     def test_no_url_is_a_noop(self):

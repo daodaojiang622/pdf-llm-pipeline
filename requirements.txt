@@ -13,7 +13,7 @@ Flask==3.1.0
 # Text extraction and OCR
 PyMuPDF==1.24.14
 rapidocr-onnxruntime==1.4.4
-onnxruntime==1.16.3
+onnxruntime==1.20.1
 numpy==1.26.4
 opencv-python==4.6.0.66
 pillow==10.2.0

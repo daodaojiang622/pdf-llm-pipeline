@@ -1,8 +1,3 @@
-"""Signed outbound webhooks with retries, using only the standard library.
-
-Compatible with Python 3.9, the Lambda runtime used by this project.
-"""
-
 import hashlib
 import hmac
 import http.client
@@ -30,16 +25,13 @@ SIGNATURE_TOLERANCE_SECONDS = 300
 MAX_WEBHOOK_URL_LENGTH = 2048
 SUMMARY_URL_EXPIRY_SECONDS = 3600
 
-# Stable namespace so redelivery of one job outcome keeps the same eventId.
 _EVENT_NAMESPACE = uuid.UUID("6f1d2c1e-8f0b-5a57-9a43-0c7f6f6f7b11")
-
 
 class WebhookUrlError(ValueError):
     """The webhook URL is not an allowed delivery target."""
 
 
 class WebhookDeliveryError(Exception):
-    """Delivery failed permanently or retries were exhausted."""
 
     def __init__(self, message, attempts, status=None):
         super().__init__(message)
@@ -74,9 +66,14 @@ class WebhookPayload:
 
 
 def build_payload(document_id, event_type, summary_url=None, error=None):
-    """Build a payload whose eventId is stable per document and event type."""
+    """a payload with a deterministic event_id (UUIDv5).
+
+    Using UUIDv5 instead of UUIDv4 ensures that even if SQS redelivers the same
+    job twice, the generated key remains identical so downstream
+    consumers can reliably deduplicate events.
+    """
     if event_type not in EVENT_TYPES:
-        raise ValueError(f"Unsupported webhook event type: {event_type}")
+        raise ValueError(f"Unsupported event type: {event_type}")
     completed_at = (
         datetime.now(timezone.utc)
         .isoformat(timespec="milliseconds")
@@ -102,9 +99,8 @@ def _compute_signature(payload: Union[str, bytes], secret: str, timestamp: int) 
 
 
 def sign_webhook_payload(payload, secret, timestamp=None):
-    """Return a `t=<unix_seconds>,v1=<hex_signature>` header value."""
     if not secret:
-        raise ValueError("Webhook secret is required")
+        raise ValueError("secret is required")
     timestamp = int(time.time()) if timestamp is None else int(timestamp)
     return f"t={timestamp},v1={_compute_signature(payload, secret, timestamp)}"
 
@@ -116,7 +112,6 @@ def verify_webhook_signature(
     tolerance_seconds=SIGNATURE_TOLERANCE_SECONDS,
     now=None,
 ):
-    """Verify a signature against the exact raw request body."""
     if not secret or not signature_header:
         return False
 
@@ -165,7 +160,11 @@ def _is_blocked_ip(value):
 
 
 def validate_webhook_url(url, allow_private=None):
-    """Reject URLs that could reach internal services. Performs no DNS lookup."""
+    """Validate the target URL to mitigate SSRF attacks.
+
+    Enforces HTTPS and blocks localhost/private IP literals in production.
+    Hostnames are re-validated at TCP connect time to prevent DNS rebinding.
+    """
     allow_private = _private_urls_allowed() if allow_private is None else allow_private
     if not isinstance(url, str) or not url or len(url) > MAX_WEBHOOK_URL_LENGTH:
         raise WebhookUrlError("Webhook URL is missing or too long")
@@ -201,7 +200,11 @@ def validate_webhook_url(url, allow_private=None):
 
 
 def _connect_to_validated_address(address, timeout, allow_private):
-    """Resolve and connect to a checked IP, which prevents DNS rebinding."""
+    """Resolve DNS and verify all target IPs before opening a TCP socket.
+
+    Blocks private/internal IPs (e.g., AWS IMDS 169.254.169.254) right at
+    connection time to defend against DNS rebinding attacks.
+    """
     host, port = address
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     ips = list(dict.fromkeys(info[4][0] for info in infos))
@@ -212,13 +215,12 @@ def _connect_to_validated_address(address, timeout, allow_private):
     for ip in ips:
         try:
             return socket.create_connection((ip, port), timeout)
-        except OSError as exc:
-            last_error = exc
+        except OSError as e:
+            last_error = e
     raise last_error or OSError("Webhook host did not resolve")
 
 
 def _post(url, body, headers, timeout_seconds):
-    """POST once, enforce a whole-request deadline, and never follow redirects."""
     allow_private = _private_urls_allowed()
     parts = urlsplit(url)
     connection_class = (
@@ -245,6 +247,9 @@ def _post(url, body, headers, timeout_seconds):
         except BaseException as exc:  # Re-raised on the calling thread.
             outcome["error"] = exc
 
+    # Enforce a hard wall-clock timeout for the entire HTTP request
+    # Python's socket timeout only applies to individual r/w and
+    # won't stop a slow-drip server from stalling the connection indefinitely
     worker = threading.Thread(target=send, daemon=True)
     worker.start()
     worker.join(timeout_seconds)
@@ -271,12 +276,6 @@ def dispatch_webhook(
     timeout_ms=5000,
     time_budget_ms=None,
 ):
-    """Deliver a payload, retrying with full-jitter exponential backoff.
-
-    `max_retries` excludes the first attempt. `time_budget_ms` stops retries
-    before a caller's deadline. Returns a result dict or raises
-    WebhookDeliveryError.
-    """
     if not secret:
         raise ValueError("Webhook secret is required")
     try:
@@ -292,6 +291,8 @@ def dispatch_webhook(
     last_reason = "no attempt made"
     attempts = 0
 
+    # Track remaining execution budget (e.g., Lambda remaining time) so retry
+    # backoff sleeps never push the worker past its hard invocation timeout
     def remaining_ms():
         if time_budget_ms is None:
             return None
@@ -307,7 +308,7 @@ def dispatch_webhook(
 
         headers = {
             "Content-Type": "application/json",
-            # Signed per attempt so retries stay inside the replay window.
+            # Signed per attempt so retries stay inside the replay window
             "X-Webhook-Signature": sign_webhook_payload(body_text, secret),
             "X-Idempotency-Key": payload.event_id,
             "X-Webhook-Event": payload.event_type,
@@ -316,11 +317,11 @@ def dispatch_webhook(
 
         try:
             status = _post(url, body, headers, attempt_timeout)
-        except WebhookUrlError as exc:
-            raise WebhookDeliveryError(str(exc), attempts=attempts) from exc
-        except (OSError, http.client.HTTPException) as exc:
+        except WebhookUrlError as e:
+            raise WebhookDeliveryError(str(e), attempts=attempts) from e
+        except (OSError, http.client.HTTPException) as e:
             last_status = None
-            last_reason = type(exc).__name__
+            last_reason = type(e).__name__
         else:
             last_status = status
             last_reason = f"HTTP {status}"
@@ -357,7 +358,11 @@ def dispatch_webhook(
 
 
 def _presign_summary_url(summary_path):
-    """Return a temporary URL for an S3 summary, or None for local files."""
+    """Generate a short-lived S3 Presigned URL (Claim Check pattern).
+
+    Keeps webhook payloads lightweight and grants temporary, read-only access
+    to a single object over HTTPS without exposing AWS credentials.
+    """
     if not summary_path or not summary_path.startswith("s3://"):
         return None
     import boto3
@@ -378,7 +383,6 @@ def notify_job_outcome(
     error=None,
     time_budget_ms=None,
 ):
-    """Send a job webhook without ever raising into the processing pipeline."""
     try:
         url = webhook_url or os.environ.get("DEFAULT_WEBHOOK_URL")
         if not url:
@@ -402,6 +406,7 @@ def notify_job_outcome(
             job_id, event_type, summary_url=summary_url, error=error
         )
         result = dispatch_webhook(url, payload, secret, time_budget_ms=time_budget_ms)
+        # WARNING, because Lambda's Python runtime logs WARNING and above by default
         logger.warning(
             "Webhook delivered for job %s event %s (status=%s attempts=%s)",
             job_id,
@@ -410,22 +415,27 @@ def notify_job_outcome(
             result["attempts"],
         )
         return True
-    except WebhookDeliveryError as exc:
+    
+    except WebhookDeliveryError as e:
         logger.error(
             "Webhook delivery failed for job %s event %s (status=%s attempts=%s): %s",
             job_id,
             event_type,
-            exc.status,
-            exc.attempts,
-            exc,
+            e.status,
+            e.attempts,
+            e,
         )
-    except Exception as exc:
+    except Exception as e:
         logger.error(
-            "Unexpected webhook error for job %s: %s", job_id, type(exc).__name__
+            "Unexpected webhook error for job %s: %s", job_id, type(e).__name__
         )
     return False
 
 
 def without_webhook_url(job):
-    """Copy a job for API output, hiding a URL that may embed a token."""
+    """Strip webhook_url from job metadata before returning it in API responses.
+
+    Prevents leaking private callback endpoints or embedded query tokens to
+    unauthorized callers inspecting job status.
+    """
     return {key: value for key, value in job.items() if key != "webhook_url"}
