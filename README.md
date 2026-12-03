@@ -1,5 +1,7 @@
 # PDF Processor Application
 
+[![CI](https://github.com/daodaojiang622/pdf-llm-pipeline/actions/workflows/ci.yml/badge.svg)](https://github.com/daodaojiang622/pdf-llm-pipeline/actions/workflows/ci.yml)
+
 This application allows users to upload PDF documents, extract text using OCR, and generate summaries using an LLM (Google Gemini by default, or xAI Grok).
 
 ## Features
@@ -146,3 +148,5 @@ Network errors, timeouts, and HTTP `408`, `429`, and `5xx` are retried. Other no
 ```
 python3 -m unittest discover -s tests
 ```
+
+Tests that need PyMuPDF or RapidOCR are skipped when those packages are missing. [CI](.github/workflows/ci.yml) runs on every push to `main` and every pull request: it runs the tests on Python 3.12 with all dependencies installed, lints `template.yaml` with cfn-lint, and builds the Lambda image and runs the tests inside it.
